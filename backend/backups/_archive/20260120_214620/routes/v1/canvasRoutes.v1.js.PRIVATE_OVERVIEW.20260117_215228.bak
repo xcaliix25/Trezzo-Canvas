@@ -1,0 +1,47 @@
+import express from "express";
+import { requireAuth } from "../../middleware/authMiddleware.js";
+import { requireEntitlement } from "../../middleware/monetizationSSoT.js";
+
+import {
+  listMyProjects,
+  getProjectById,
+  createProject,
+  updateProject,
+  duplicateProject,
+  archiveProject,
+} from "../../controllers/canvasController.js";
+
+export const publicCanvasV1Router = express.Router();
+
+publicCanvasV1Router.get("/overview", (_req, res) => {
+  res.json({ ok: true, scope: "public", feature: "canvas", v: 1, ts: new Date().toISOString() });
+});
+
+const router = express.Router();
+router.use(requireAuth);
+
+// canonical resources
+router.get("/projects", listMyProjects);
+router.post("/projects", express.json({ limit: "2mb" }), createProject);
+router.get("/projects/:id", getProjectById);
+router.patch("/projects/:id", express.json({ limit: "4mb" }), updateProject);
+
+router.post("/projects/:id/duplicate", duplicateProject);
+router.post("/projects/:id/archive", archiveProject);
+
+// actions
+router.post(
+  "/projects/:id/open",
+  requireEntitlement("CANVAS_OPEN"),
+  express.json({ limit: "128kb" }),
+  (req, res) => res.json({ ok: true, opened: true, projectId: String(req.params.id) })
+);
+
+router.post(
+  "/projects/:id/export",
+  requireEntitlement("CANVAS_EXPORT"),
+  express.json({ limit: "256kb" }),
+  (req, res) => res.json({ ok: true, jobId: `cvexp_${Date.now()}` })
+);
+
+export default router;

@@ -1,0 +1,25 @@
+import mongoose from "mongoose";
+const { Schema, model, models } = mongoose;
+
+const CanvasDocumentSchema = new Schema(
+  {
+    ownerUserId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    projectId: { type: Schema.Types.ObjectId, ref: "CanvasProject", required: true, index: true },
+
+    kind: { type: String, default: "canvas", maxlength: 40, trim: true },
+    status: { type: String, enum: ["active", "archived"], default: "active", index: true },
+
+    schemaVersion: { type: Number, default: 1 },
+    currentVersionId: { type: Schema.Types.ObjectId, ref: "CanvasDocumentVersion", default: null, index: true },
+    currentVersion: { type: Number, default: 0 },
+
+    // lightweight meta (do not store huge doc here)
+    meta: { type: Schema.Types.Mixed, default: {} },
+  },
+  { timestamps: true }
+);
+
+CanvasDocumentSchema.index({ ownerUserId: 1, status: 1, updatedAt: -1 });
+CanvasDocumentSchema.index({ projectId: 1, status: 1 });
+
+export default models.CanvasDocument || model("CanvasDocument", CanvasDocumentSchema);

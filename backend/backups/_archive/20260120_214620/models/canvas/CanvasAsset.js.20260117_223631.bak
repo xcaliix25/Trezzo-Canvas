@@ -1,0 +1,28 @@
+import mongoose from "mongoose";
+const { Schema, model, models } = mongoose;
+
+const CanvasAssetSchema = new Schema(
+  {
+    ownerUserId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    projectId: { type: Schema.Types.ObjectId, ref: "CanvasProject", default: null, index: true },
+    documentId: { type: Schema.Types.ObjectId, ref: "CanvasDocument", default: null, index: true },
+
+    type: { type: String, default: "image", maxlength: 30, trim: true }, // image/font/video/...
+    mime: { type: String, default: "", maxlength: 120, trim: true },
+    size: { type: Number, default: 0 },
+
+    storage: { type: String, enum: ["local", "s3"], default: "local" },
+    key: { type: String, required: true, maxlength: 500 }, // path or s3 key
+
+    hash: { type: String, default: "", maxlength: 128, index: true }, // dedupe
+    width: { type: Number, default: null },
+    height: { type: Number, default: null },
+  },
+  { timestamps: true }
+);
+
+CanvasAssetSchema.index({ ownerUserId: 1, createdAt: -1 });
+CanvasAssetSchema.index({ projectId: 1, createdAt: -1 });
+CanvasAssetSchema.index({ documentId: 1, createdAt: -1 });
+
+export default models.CanvasAsset || model("CanvasAsset", CanvasAssetSchema);

@@ -1,0 +1,182 @@
+import path from "path";
+import crypto from "crypto";
+import CanvasAsset from "../models/canvas/CanvasAsset.js";
+import { ok, fail } from "../utils/httpEnvelope.js"; // adjust if your project uses different helpers
+
+import mongoose from "mongoose";
+
+function asObjectId(id) {
+  if (!id) return null;
+  if (!mongoose.isValidObjectId(String(id))) return null;
+  return new mongoose.Types.ObjectId(String(id));
+}
+
+
+function clamp(n, a, b) { return Math.max(a, Math.min(b, n)); }
+function safeStr(x, max=200) { return String(x ?? "").trim().slice(0, max); }
+
+function pickUploadedFile(req) {
+  // multer can set req.file or req.files
+  if (req.file) return req.file;
+  const arr = Array.isArray(req.files) ? req.files : [];
+  return arr[0] || null;
+}
+
+function computeSha256(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+// POST /api/v1/canvas/assets  (multipart)
+// fields: file, title?, folderId?, tags? (comma or json)
+export async function createAsset(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner) return fail(res, 401, "AUTH_REQUIRED", "Nepřihlášený uživatel.", requestId);
+
+    const f = pickUploadedFile(req);
+    if (!f) return fail(res, 400, "FILE_REQUIRED", "Chybí soubor (multipart field: file).", requestId);
+
+    const title = safeStr(req.body?.title || f.originalname || "asset");
+    const folderId = safeStr(req.body?.folderId || "");
+    let tags = req.body?.tags ?? null;
+    if (typeof tags === "string") {
+      const s = tags.trim();
+      if (s.startsWith("[") || s.startsWith("{")) {
+        try { tags = JSON.parse(s); } catch { /* ignore */ }
+      }
+    }
+    let tagsArr = Array.isArray(tags) ? tags : (typeof tags === "string" ? tags.split(",") : []);
+    tagsArr = tagsArr.map(t => safeStr(t, 48)).filter(Boolean).slice(0, 30);
+
+    // multer diskStorage doesn't give buffer. If you want hash, read file back (ok for small assets).
+    // If your storage is huge, switch to memoryStorage + stream.
+    let sha256 = null;
+    try {
+      const fs = await import("fs/promises");
+      const buf = await fs.readFile(f.path);
+      sha256 = computeSha256(buf);
+    } catch {}
+
+    const asset = await CanvasAsset.create({
+      ownerUserId: owner,
+      status: "active",
+      title,
+      folderId: folderId || null,
+      tags: tagsArr,
+      mime: f.mimetype || null,
+      sizeBytes: Number(f.size || 0) || 0,
+      storage: {
+        driver: "local",
+        key: String(f.filename || ""),
+        relPath: String(f.path || ""),
+        url: `/uploads/canvas/${encodeURIComponent(String(f.filename || ""))}`,
+        sha256,
+      },
+      meta: {
+        originalName: f.originalname || null,
+      },
+    });
+
+    return ok(res, { asset }, requestId);
+  } catch (err) {
+    return fail(res, 500, "ASSET_CREATE_FAILED", "Upload assetu selhal.", requestId, String(err?.message || err));
+  }
+}
+
+// GET /api/v1/canvas/assets?query=&tag=&folderId=&limit=&cursor=
+export async function listAssets(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner) return fail(res, 401, "AUTH_REQUIRED", "Nepřihlášený uživatel.", requestId);
+
+    const limit = clamp(Number(req.query?.limit || 30), 1, 100);
+    const q = safeStr(req.query?.query || "", 120);
+    const tag = safeStr(req.query?.tag || "", 48);
+    const folderId = safeStr(req.query?.folderId || "", 80);
+
+    const find = { ownerUserId: owner, status: { $ne: "deleted" } };
+    if (folderId) find.folderId = folderId;
+
+    // Search: text index if exists, otherwise regex fallback
+    if (q) {
+      find.$or = [
+        { title: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" } },
+        { tags: { $in: [q] } },
+      ];
+    }
+    if (tag) {
+      find.tags = { $in: [tag] };
+    }
+
+    const items = await CanvasAsset.find(find)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(limit)
+      .lean();
+
+    return ok(res, { items, meta: { limit } }, requestId);
+  } catch (err) {
+    return fail(res, 500, "ASSET_LIST_FAILED", "Načtení assetů selhalo.", requestId, String(err?.message || err));
+  }
+}
+
+// PATCH /api/v1/canvas/assets/:id  (title/tags/folderId)
+export async function updateAsset(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner) return fail(res, 401, "AUTH_REQUIRED", "Nepřihlášený uživatel.", requestId);
+
+    const id = safeStr(req.params?.id || "", 80);
+    if (!id) return fail(res, 400, "BAD_REQUEST", "Chybí id.", requestId);
+
+    const patch = {};
+    if ("title" in (req.body || {})) patch.title = safeStr(req.body.title || "", 200);
+    if ("folderId" in (req.body || {})) patch.folderId = safeStr(req.body.folderId || "", 80) || null;
+    if ("tags" in (req.body || {})) {
+      let tags = req.body.tags;
+      if (typeof tags === "string") {
+        const s = tags.trim();
+        if (s.startsWith("[") || s.startsWith("{")) {
+          try { tags = JSON.parse(s); } catch {}
+        }
+      }
+      let tagsArr = Array.isArray(tags) ? tags : (typeof tags === "string" ? tags.split(",") : []);
+      tagsArr = tagsArr.map(t => safeStr(t, 48)).filter(Boolean).slice(0, 30);
+      patch.tags = tagsArr;
+    }
+
+    const updated = await CanvasAsset.findOneAndUpdate(
+      { _id: id, ownerUserId: owner, status: { $ne: "deleted" } },
+      { $set: patch },
+      { new: true }
+    ).lean();
+
+    if (!updated) return fail(res, 404, "NOT_FOUND", "Asset nenalezen.", requestId);
+    return ok(res, { asset: updated }, requestId);
+  } catch (err) {
+    return fail(res, 500, "ASSET_UPDATE_FAILED", "Update assetu selhal.", requestId, String(err?.message || err));
+  }
+}
+
+// DELETE /api/v1/canvas/assets/:id  (soft delete)
+export async function deleteAsset(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner) return fail(res, 401, "AUTH_REQUIRED", "Nepřihlášený uživatel.", requestId);
+
+    const id = safeStr(req.params?.id || "", 80);
+    const updated = await CanvasAsset.findOneAndUpdate(
+      { _id: id, ownerUserId: owner, status: { $ne: "deleted" } },
+      { $set: { status: "deleted" } },
+      { new: true }
+    ).lean();
+
+    if (!updated) return fail(res, 404, "NOT_FOUND", "Asset nenalezen.", requestId);
+    return ok(res, { deleted: true }, requestId);
+  } catch (err) {
+    return fail(res, 500, "ASSET_DELETE_FAILED", "Smazání assetu selhalo.", requestId, String(err?.message || err));
+  }
+}

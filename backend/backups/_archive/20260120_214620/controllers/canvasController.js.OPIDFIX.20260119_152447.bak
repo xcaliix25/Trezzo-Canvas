@@ -1,0 +1,961 @@
+import mongoose from "mongoose";
+import crypto from "crypto";
+import CanvasProject from "../models/canvas/CanvasProject.js";
+
+import CanvasDocument from "../models/canvas/CanvasDocument.js";
+import CanvasDocumentVersion from "../models/canvas/CanvasDocumentVersion.js";
+import CanvasOpLog from "../models/canvas/CanvasOpLog.js";
+import { applyCanvasOps } from "../services/canvas/applyCanvasOps.js";
+function asObjectId(id) {
+  if (id instanceof mongoose.Types.ObjectId) return id;
+  if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
+  return new mongoose.Types.ObjectId(String(id));
+}
+
+function pickTitle(x) {
+  const t = typeof x === "string" ? x.trim() : "";
+  return t ? t.slice(0, 140) : "Untitled";
+}
+
+function safeDoc(x) {
+  // Accept object/array; fallback {}
+  if (x && typeof x === "object") return x;
+  return {};
+}
+
+function safeMeta(x) {
+  // Accept plain object; fallback {}
+  if (x && typeof x === "object") return x;
+  return {};
+}
+
+function estimateJsonBytes(x) {
+  try {
+    const str = JSON.stringify(x ?? {});
+    return Buffer.byteLength(str, "utf8");
+  } catch {
+    return 0;
+  }
+  if (x && typeof x === "object") return x;
+  return {};
+}
+
+function ok(res, data, requestId) {
+  return res
+    .status(200)
+    .json({ ok: true, data, ...(requestId ? { requestId } : {}) });
+}
+
+function _jsonSizeBytes(x) {
+  try {
+    return Buffer.byteLength(JSON.stringify(x ?? {}), "utf8");
+  } catch {
+    return 0;
+  }
+}
+function _sha256Hex(x) {
+  return crypto.createHash("sha256").update(String(x), "utf8").digest("hex");
+}
+function _canvasPlanLimits(plan) {
+  const p = String(plan || "").toUpperCase();
+  if (p === "PLUS") return { maxBytes: 2_000_000 };
+  if (p === "BIZ") return { maxBytes: 6_000_000 };
+  if (p === "ADMIN") return { maxBytes: 12_000_000 };
+  return { maxBytes: 800_000 };
+}
+
+function fail(res, status, code, message, requestId, details) {
+  return res.status(status).json({
+    ok: false,
+    error: { code, message, ...(details != null ? { details } : {}) },
+    ...(requestId ? { requestId } : {}),
+  });
+}
+
+// GET /api/canvas/my
+export async function listMyProjects(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner)
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const items = await CanvasProject.find({
+      ownerUserId: owner,
+      status: "active",
+    })
+      .sort({ updatedAt: -1 })
+      .limit(100)
+      .lean();
+
+    return ok(res, { items }, requestId);
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "CANVAS_LIST_FAILED",
+      "Načtení projektů selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+// GET /api/canvas/:id
+export async function getProjectById(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner)
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const id = asObjectId(req.params.id);
+    if (!id)
+      return fail(res, 400, "BAD_ID", "Neplatné id projektu.", requestId);
+
+    const doc = await CanvasProject.findOne({
+      _id: id,
+      ownerUserId: owner,
+    }).lean();
+    if (!doc)
+      return fail(res, 404, "NOT_FOUND", "Projekt nenalezen.", requestId);
+
+    // SaaS: attach current version payload if available
+    let currentVersionDoc = null;
+    let currentVersionMeta = null;
+    if (doc.documentId) {
+      const head = await CanvasDocument.findOne({
+        _id: doc.documentId,
+        ownerUserId: owner,
+      }).lean();
+      if (head?.activeVersion) {
+        const ver = await CanvasDocumentVersion.findOne({
+          _id: head.activeVersion,
+          ownerUserId: owner,
+        }).lean();
+        if (ver) {
+          currentVersionDoc = ver.doc || null;
+          currentVersionMeta = ver.meta || null;
+        }
+      }
+    }
+    return ok(
+      res,
+      {
+        project: doc,
+        current: { doc: currentVersionDoc, meta: currentVersionMeta },
+      },
+      requestId
+    );
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "CANVAS_GET_FAILED",
+      "Načtení projektu selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+// POST /api/canvas
+export async function createProject(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner) {
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+    }
+
+    const body = req.body || {};
+    const srcProjectId =
+      body.srcProjectId || body.sourceProjectId || body.src || null;
+
+    // =====================================================
+    // CREATE NEW PROJECT (no duplication)
+    // =====================================================
+    if (!srcProjectId) {
+      const title = pickTitle(body.title);
+      const kind =
+        typeof body.kind === "string"
+          ? body.kind.trim().slice(0, 40)
+          : "canvas";
+
+      const created = await CanvasProject.create({
+        ownerUserId: owner,
+        status: "active",
+        title,
+        kind,
+        doc: {}, // doc is versioned (SaaS)
+        meta: safeMeta(body.meta),
+        stats: {
+          openedCount: 0,
+          exportedCount: 0,
+          lastOpenedAt: null,
+          lastExportedAt: null,
+        },
+        documentId: null,
+        currentVersion: 0,
+      });
+
+      const createdLean = await CanvasProject.findById(created._id).lean();
+      return ok(
+        res,
+        { projectId: String(created._id), project: createdLean },
+        requestId
+      );
+    }
+
+    // =====================================================
+    // DUPLICATE EXISTING PROJECT
+    // =====================================================
+    const srcId = asObjectId(srcProjectId);
+    if (!srcId)
+      return fail(
+        res,
+        400,
+        "BAD_ID",
+        "Neplatné id zdrojového projektu.",
+        requestId
+      );
+
+    const src = await CanvasProject.findOne({
+      _id: srcId,
+      ownerUserId: owner,
+    }).lean();
+    if (!src)
+      return fail(
+        res,
+        404,
+        "NOT_FOUND",
+        "Zdrojový projekt nenalezen.",
+        requestId
+      );
+
+    const created = await CanvasProject.create({
+      ownerUserId: owner,
+      status: "active",
+      title: pickTitle(`${(src.title || "Untitled").toString()} (copy)`),
+      kind: src.kind || "canvas",
+      doc: {}, // doc is versioned (SaaS)
+      meta: safeMeta(src.meta),
+      stats: {
+        openedCount: 0,
+        exportedCount: 0,
+        lastOpenedAt: null,
+        lastExportedAt: null,
+      },
+      documentId: null,
+      currentVersion: 0,
+    });
+
+    // SaaS: duplicate head + v1 from current version if exists
+    let baseDoc = {};
+    let baseMeta = safeMeta(src.meta);
+
+    if (src.documentId) {
+      const head = await CanvasDocument.findOne({
+        _id: src.documentId,
+        ownerUserId: owner,
+      }).lean();
+      if (head?.activeVersion) {
+        const ver = await CanvasDocumentVersion.findOne({
+          _id: head.activeVersion,
+          ownerUserId: owner,
+        }).lean();
+        if (ver) {
+          baseDoc = safeDoc(ver.doc);
+          baseMeta = safeMeta(ver.meta) || baseMeta;
+        }
+      }
+    }
+
+    const newHead = await CanvasDocument.create({
+      ownerUserId: owner,
+      projectId: created._id,
+      kind: created.kind,
+      status: "active",
+      schemaVersion: 1,
+      meta: baseMeta,
+      currentVersion: 1,
+      currentVersionId: null,
+    });
+
+    const v1 = await CanvasDocumentVersion.create({
+      ownerUserId: owner,
+      projectId: created._id,
+      documentId: newHead._id,
+      version: 1,
+      doc: baseDoc,
+      meta: baseMeta,
+      sizeBytes: estimateJsonBytes(baseDoc),
+      source: "duplicate",
+    });
+
+    await CanvasDocument.updateOne(
+      { _id: newHead._id },
+      { $set: { currentVersionId: v1._id, currentVersion: 1 } }
+    );
+
+    await CanvasProject.updateOne(
+      { _id: created._id },
+      { $set: { documentId: newHead._id, currentVersion: 1, meta: baseMeta } }
+    );
+
+    const createdLean = await CanvasProject.findById(created._id).lean();
+    return ok(
+      res,
+      { projectId: String(created._id), project: createdLean },
+      requestId
+    );
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "CANVAS_CREATE_FAILED",
+      "Vytvoření projektu selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+/* TM_CANVAS_CREATEPROJECT_BRACECOUNT_V2_DONE */
+
+// POST /api/canvas/:id/archive
+export async function archiveProject(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner)
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const id = asObjectId(req.params.id);
+    if (!id)
+      return fail(res, 400, "BAD_ID", "Neplatné id projektu.", requestId);
+
+    const updated = await CanvasProject.findOneAndUpdate(
+      { _id: id, ownerUserId: owner },
+      { $set: { status: "archived" } },
+      { new: true }
+    ).lean();
+
+    if (!updated)
+      return fail(res, 404, "NOT_FOUND", "Projekt nenalezen.", requestId);
+    return ok(
+      res,
+      { archived: true, projectId: String(updated._id) },
+      requestId
+    );
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "CANVAS_ARCHIVE_FAILED",
+      "Archivace selhala.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+// --- AUTO-ADDED: missing export duplicateProject (SaaS safety) ---
+// POST /api/canvas/:id/duplicate
+export async function duplicateProject(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+
+  try {
+    // prefer existing helpers if present
+    const _ok =
+      typeof ok === "function"
+        ? ok
+        : (r, data) =>
+            r
+              .status(200)
+              .json({ ok: true, data, ...(requestId ? { requestId } : {}) });
+
+    const _fail =
+      typeof fail === "function"
+        ? fail
+        : (r, status, code, message, _rid, details) =>
+            r.status(status).json({
+              ok: false,
+              error: { code, message, ...(details != null ? { details } : {}) },
+              ...(requestId ? { requestId } : {}),
+            });
+
+    // resolve owner id
+    const ownerRaw = req.user?._id || req.user?.id;
+    if (!ownerRaw)
+      return _fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const ownerStr = String(ownerRaw);
+    if (!mongoose?.Types?.ObjectId?.isValid(ownerStr)) {
+      return _fail(res, 401, "AUTH_REQUIRED", "Neplatný uživatel.", requestId);
+    }
+    const owner = new mongoose.Types.ObjectId(ownerStr);
+
+    const idStr = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(idStr)) {
+      return _fail(res, 400, "BAD_ID", "Neplatné id projektu.", requestId);
+    }
+    const id = new mongoose.Types.ObjectId(idStr);
+
+    const src = await CanvasProject.findOne({
+      _id: id,
+      ownerUserId: owner,
+    }).lean();
+    if (!src)
+      return _fail(res, 404, "NOT_FOUND", "Projekt nenalezen.", requestId);
+
+    const title =
+      typeof src.title === "string" && src.title.trim()
+        ? src.title.trim()
+        : "Untitled";
+    const copyTitle = (title + " (copy)").slice(0, 140);
+
+    // copy core fields; reset stats; keep doc/meta as-is
+    const created = await CanvasProject.create({
+      ownerUserId: owner,
+      status: "active",
+      title: copyTitle,
+      kind: src.kind || "canvas",
+      doc: src.doc || {},
+      meta: src.meta || {},
+      stats: {
+        openedCount: 0,
+        exportedCount: 0,
+        lastOpenedAt: null,
+        lastExportedAt: null,
+      },
+
+      // If your schema has these fields (safe): keep link to same document/version if present.
+      ...(src.documentId ? { documentId: src.documentId } : {}),
+      ...(src.currentVersion ? { currentVersion: src.currentVersion } : {}),
+    });
+
+    return _ok(
+      res,
+      {
+        projectId: String(created._id),
+        project: created.toObject ? created.toObject() : created,
+      },
+      requestId
+    );
+  } catch (err) {
+    const msg = String(err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      error: {
+        code: "CANVAS_DUP_FAILED",
+        message: "Duplikace selhala.",
+        details: msg,
+      },
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+}
+// --- END AUTO-ADDED ---
+
+// --- AUTO-ADDED: missing export updateProject (legacy routes compatibility) ---
+// PATCH /api/canvas/:id  (also used by legacy /routes/canvasRoutes.js)
+export async function updateProject(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+
+  try {
+    const ownerRaw = req.user?._id || req.user?.id;
+    if (!ownerRaw) {
+      return res.status(401).json({
+        ok: false,
+        error: { code: "AUTH_REQUIRED", message: "Nepřihlášený uživatel." },
+        ...(requestId ? { requestId } : {}),
+      });
+    }
+
+    const ownerStr = String(ownerRaw);
+    if (!mongoose?.Types?.ObjectId?.isValid(ownerStr)) {
+      return res.status(401).json({
+        ok: false,
+        error: { code: "AUTH_REQUIRED", message: "Neplatný uživatel." },
+        ...(requestId ? { requestId } : {}),
+      });
+    }
+    const owner = new mongoose.Types.ObjectId(ownerStr);
+
+    const idStr = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(idStr)) {
+      return res.status(400).json({
+        ok: false,
+        error: { code: "BAD_ID", message: "Neplatné id projektu." },
+        ...(requestId ? { requestId } : {}),
+      });
+    }
+    const id = new mongoose.Types.ObjectId(idStr);
+
+    const body = req.body || {};
+    const patch = {};
+
+    if ("title" in body) {
+      const t = typeof body.title === "string" ? body.title.trim() : "";
+      patch.title = t ? t.slice(0, 140) : "Untitled";
+    }
+    if ("kind" in body && typeof body.kind === "string")
+      patch.kind = body.kind.trim().slice(0, 40);
+    if ("doc" in body)
+      patch.doc = body.doc && typeof body.doc === "object" ? body.doc : {};
+    if ("meta" in body)
+      patch.meta = body.meta && typeof body.meta === "object" ? body.meta : {};
+
+    const updated = await CanvasProject.findOneAndUpdate(
+      { _id: id, ownerUserId: owner, status: { $ne: "archived" } },
+      { $set: patch },
+      { new: true }
+    ).lean();
+
+    if (!updated) {
+      return res.status(404).json({
+        ok: false,
+        error: { code: "NOT_FOUND", message: "Projekt nenalezen." },
+        ...(requestId ? { requestId } : {}),
+      });
+    }
+
+    return res.status(200).json({
+      ok: true,
+      data: { project: updated },
+      ...(requestId ? { requestId } : {}),
+    });
+  } catch (err) {
+    const msg = String(err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      error: {
+        code: "CANVAS_UPDATE_FAILED",
+        message: "Uložení projektu selhalo.",
+        details: msg,
+      },
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+}
+// --- END AUTO-ADDED ---
+
+/* ------------------------------ Canvas v1 helpers ------------------------------ */
+function _canvasOwnerId(req) {
+  const id = req.user?._id || req.user?.id;
+  return asObjectId(id);
+}
+
+async function _getProjectOwned(projectId, owner) {
+  return await CanvasProject.findOne({
+    _id: projectId,
+    ownerUserId: owner,
+  }).lean();
+}
+
+async function _ensureDocument(projectId, owner, kind = "canvas") {
+  let doc = await CanvasDocument.findOne({
+    projectId,
+    ownerUserId: owner,
+  }).lean();
+  if (doc) return doc;
+  const created = await CanvasDocument.create({
+    ownerUserId: owner,
+    projectId,
+    status: "active",
+    kind,
+    activeVersion: null,
+  });
+  return created.toObject();
+}
+
+async function _nextVersionNumber(documentId) {
+  const last = await CanvasDocumentVersion.findOne({ documentId })
+    .sort({ version: -1 })
+    .select({ version: 1 })
+    .lean();
+  return (last?.version || 0) + 1;
+}
+
+// GET /api/v1/canvas/projects/:id/current
+export async function getCurrentProject(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner)
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const id = asObjectId(req.params.id || req.params.projectId);
+    if (!id)
+      return fail(res, 400, "BAD_ID", "Neplatné id projektu.", requestId);
+
+    const project = await CanvasProject.findOne({
+      _id: id,
+      ownerUserId: owner,
+    }).lean();
+    if (!project)
+      return fail(res, 404, "NOT_FOUND", "Projekt nenalezen.", requestId);
+
+    // Prefer latest saved version (expert SaaS). Fallback to legacy project.doc/meta.
+    let current = {
+      version: null,
+      doc: project.doc || {},
+      meta: project.meta || {},
+    };
+
+    try {
+      const { default: CanvasDocumentVersion } = await import(
+        "../models/canvas/CanvasDocumentVersion.js"
+      );
+      const latest = await CanvasDocumentVersion.findOne({
+        projectId: id,
+        ownerUserId: owner,
+      })
+        .sort({ version: -1 })
+        .lean();
+
+      if (latest) {
+        current = {
+          version: latest.version ?? null,
+          doc: latest.doc || {},
+          meta: latest.meta || {},
+        };
+      }
+    } catch (_e) {
+      // ignore if model missing; keep fallback
+    }
+
+    return ok(res, { project, current }, requestId);
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "CANVAS_CURRENT_FAILED",
+      "Načtení current verze selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+// GET /api/v1/canvas/projects/:id/versions?limit=20
+export async function listProjectVersions(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = _canvasOwnerId(req);
+    if (!owner)
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const pid = asObjectId(req.params.id);
+    if (!pid)
+      return fail(res, 400, "BAD_ID", "Neplatné id projektu.", requestId);
+
+    const project = await _getProjectOwned(pid, owner);
+    if (!project)
+      return fail(res, 404, "NOT_FOUND", "Projekt nenalezen.", requestId);
+
+    const limit = Math.max(1, Math.min(50, Number(req.query.limit || 20)));
+
+    const items = await CanvasDocumentVersion.find({
+      projectId: pid,
+      ownerUserId: owner,
+    })
+      .sort({ version: -1 })
+      .limit(limit)
+      .select({ _id: 1, version: 1, sizeBytes: 1, hash: 1, createdAt: 1 })
+      .lean();
+
+    return ok(res, { projectId: String(pid), items }, requestId);
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "CANVAS_VERSIONS_LIST_FAILED",
+      "Načtení verzí selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+// POST /api/v1/canvas/projects/:id/versions  (autosave -> create new version)
+export async function createProjectVersion(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = _canvasOwnerId(req);
+    if (!owner)
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const pid = asObjectId(req.params.id);
+    if (!pid)
+      return fail(res, 400, "BAD_ID", "Neplatné id projektu.", requestId);
+
+    const project = await _getProjectOwned(pid, owner);
+    if (!project)
+      return fail(res, 404, "NOT_FOUND", "Projekt nenalezen.", requestId);
+
+    const body = req.body || {};
+    const plan = req.user?.plan || req.user?.accountType || "FREE";
+    const lim = _canvasPlanLimits(plan);
+
+    const docIn = "doc" in body ? body.doc : {};
+    const metaIn = "meta" in body ? body.meta : {};
+
+    const docSizeBytes = _jsonSizeBytes({ doc: docIn, meta: metaIn });
+    if (docSizeBytes > lim.maxBytes) {
+      return fail(
+        res,
+        413,
+        "PAYLOAD_TOO_LARGE",
+        "Projekt je příliš velký pro váš tarif.",
+        requestId,
+        { sizeBytes: docSizeBytes, maxBytes: lim.maxBytes, plan }
+      );
+    }
+
+    const hash = _sha256Hex(JSON.stringify({ doc: docIn, meta: metaIn }));
+
+    // dedupe: pokud poslední verze má stejný hash, nevytvářej novou
+    try {
+      const latest = await CanvasDocumentVersion.findOne({ documentId })
+        .sort({ version: -1 })
+        .lean();
+      if (latest && latest.hash && latest.hash === hash) {
+        return ok(
+          res,
+          {
+            unchanged: true,
+            version: latest.version,
+            sizeBytes: docSizeBytes,
+            hash: hash,
+          },
+          requestId
+        );
+      }
+    } catch {}
+
+    const doc = safeDoc(body.doc);
+    const meta = safeMeta(body.meta);
+
+    // ensure CanvasDocument exists
+    const documentIdExisting = asObjectId(project.documentId);
+    const docRow = documentIdExisting
+      ? await CanvasDocument.findOne({
+          _id: documentIdExisting,
+          projectId: pid,
+          ownerUserId: owner,
+        }).lean()
+      : await _ensureDocument(pid, owner, project.kind || "canvas");
+
+    const documentId = asObjectId(docRow?._id);
+    if (!documentId)
+      return fail(res, 500, "DOC_MISSING", "Chybí CanvasDocument.", requestId);
+
+    const versionNo = await _nextVersionNumber(documentId);
+
+    const payloadStr = JSON.stringify({ doc, meta });
+    const sizeBytes = Buffer.byteLength(payloadStr, "utf8");
+
+    const created = await CanvasDocumentVersion.create({
+      sizeBytes: docSizeBytes,
+      hash: hash,
+      ownerUserId: owner,
+      projectId: pid,
+      documentId,
+      version: versionNo,
+      doc,
+      meta,
+      sizeBytes,
+      hash: hash,
+    });
+
+    // set active pointers
+    await CanvasDocument.updateOne(
+      { _id: documentId },
+      { $set: { activeVersion: created._id } }
+    );
+    await CanvasProject.updateOne(
+      { _id: pid },
+      { $set: { documentId, currentVersion: created.version } }
+    );
+
+    return ok(
+      res,
+      {
+        projectId: String(pid),
+        documentId: String(documentId),
+        currentVersion: created.version,
+        version: versionNo,
+        sizeBytes,
+      },
+      requestId
+    );
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "CANVAS_VERSION_CREATE_FAILED",
+      "Uložení verze selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+
+/**
+ * POST /api/v1/canvas/projects/:id/ops
+ * body: { baseVersion:number, ops:[{id,t,at,p}] }
+ *
+ * - deterministic: baseVersion must match project.currentVersion
+ * - append-only ops log (CanvasOpLog)
+ * - update snapshot: CanvasProject.doc + currentVersion
+ */
+export async function appendProjectOps(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+
+  function fail(status, code, message, details) {
+    return res.status(status).json({
+      ok: false,
+      error: { code, message, ...(details != null ? { details } : {}) },
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner) return fail(401, "AUTH_REQUIRED", "Nepřihlášený uživatel.");
+
+    const projectId = asObjectId(req.params.id);
+    if (!projectId) return fail(400, "BAD_ID", "Neplatné id projektu.");
+
+    const body = req.body || {};
+    const baseVersion = Number(body.baseVersion);
+    const ops = Array.isArray(body.ops) ? body.ops : [];
+
+    if (!Number.isFinite(baseVersion) || baseVersion < 0) {
+      return fail(400, "BAD_BASE_VERSION", "baseVersion musí být číslo >= 0.");
+    }
+    if (!Array.isArray(ops) || ops.length < 1 || ops.length > 200) {
+      return fail(400, "BAD_OPS", "ops musí být pole 1..200.");
+    }
+
+    // basic op validation
+    const normalized = ops.map((o) => {
+      const id = String(o?.id || "").trim();
+      const t = String(o?.t || "").trim();
+      if (!id || id.length > 80) throw Object.assign(new Error("Bad op.id"), { code: "BAD_OP" });
+      if (!t || t.length > 60) throw Object.assign(new Error("Bad op.t"), { code: "BAD_OP" });
+      return {
+        id,
+        t,
+        at: o?.at ? new Date(o.at) : new Date(),
+        p: (o?.p && typeof o.p === "object") ? o.p : {},
+      };
+    });
+
+    const project = await CanvasProject.findOne({ _id: projectId, ownerUserId: owner });
+    if (!project) return fail(404, "NOT_FOUND", "Projekt nenalezen.");
+
+    const cur = Number(project.currentVersion || 0);
+    if (cur !== baseVersion) {
+      return fail(409, "VERSION_MISMATCH", "baseVersion neodpovídá aktuální verzi.", { baseVersion, serverVersion: cur });
+    }
+
+    // apply ops deterministically to snapshot doc
+    const nextDoc = applyCanvasOps(project.doc || {}, normalized.map(n => ({ t: n.t, p: n.p })));
+
+    // versions per-op (append-only): v starts at baseVersion+1
+    const docs = normalized.map((n, i) => ({
+      projectId: project._id,
+      ownerUserId: owner,
+      v: baseVersion + i + 1,
+      opId: n.id,
+      t: n.t,
+      at: n.at,
+      p: n.p,
+    }));
+
+    // insert log first (so we never claim success without evidence)
+    try {
+      await CanvasOpLog.insertMany(docs, { ordered: true });
+    } catch (e) {
+      const msg = String(e?.message || e);
+      if (msg.includes("E11000") || msg.toLowerCase().includes("duplicate")) {
+        return fail(409, "OP_DUPLICATE", "Duplicitní opId pro tento projekt.", msg);
+      }
+      throw e;
+    }
+
+    project.doc = nextDoc;
+    project.currentVersion = baseVersion + normalized.length;
+    await project.save();
+
+    return res.status(200).json({
+      ok: true,
+      data: {
+        projectId: String(project._id),
+        baseVersion,
+        version: project.currentVersion,
+        applied: normalized.length,
+      },
+      ...(requestId ? { requestId } : {}),
+    });
+  } catch (err) {
+    const code = err?.code || "CANVAS_OPS_FAILED";
+    return res.status(500).json({
+      ok: false,
+      error: { code, message: "Uložení operací selhalo.", details: String(err?.message || err) },
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+}

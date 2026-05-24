@@ -1,0 +1,27 @@
+import mongoose from "mongoose";
+const { Schema, model, models } = mongoose;
+
+const CanvasDocumentVersionSchema = new Schema(
+  {
+    ownerUserId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    documentId: { type: Schema.Types.ObjectId, ref: "CanvasDocument", required: true, index: true },
+    projectId: { type: Schema.Types.ObjectId, ref: "CanvasProject", required: true},
+
+    version: { type: Number, required: true, min: 1, index: true },
+
+    // velký JSON (layout, nodes, styles…)
+    doc: { type: Schema.Types.Mixed, default: {} },
+      // snapshot (current state) – engine reads this
+      snapshot: { type: Schema.Types.Mixed, default: {} },
+    meta: { type: Schema.Types.Mixed, default: {} },
+
+    sizeBytes: { type: Number, default: 0 },
+    hash: { type: String, default: null, index: true }, // volitelně (sha1/sha256)
+  },
+  { timestamps: true }
+);
+
+CanvasDocumentVersionSchema.index({ documentId: 1, version: -1 }, { unique: true });
+CanvasDocumentVersionSchema.index({ projectId: 1, createdAt: -1 });
+
+export default models.CanvasDocumentVersion || model("CanvasDocumentVersion", CanvasDocumentVersionSchema);

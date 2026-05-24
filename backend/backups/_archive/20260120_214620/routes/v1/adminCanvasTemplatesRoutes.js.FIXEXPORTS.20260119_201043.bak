@@ -1,0 +1,13 @@
+/**
+ * Canonical ADMIN templates routes.
+ * Mounted at: /api/v1/admin/canvas/templates
+ *
+ * Source of truth remains in routes/v1/canvasTemplates.v1.js
+ */
+import canvasTemplatesV1, {
+  adminRouter as _adminRouter,
+} from "./canvasTemplates.v1.js";
+
+// Prefer named router if exported, fallback to default router if it already handles admin endpoints.
+const r = _adminRouter || canvasTemplatesV1;
+export default r;

@@ -1,0 +1,51 @@
+import express from "express";
+import multer from "multer";
+import path from "path";
+import fs from "fs";
+import { requireAuth } from "../../middleware/authMiddleware.js"; // adjust if path differs
+
+import {
+  createAsset,
+  listAssets,
+  updateAsset,
+  deleteAsset,
+} from "../../controllers/canvasAssetsController.js";
+
+const router = express.Router();
+
+const uploadDir = path.resolve(process.cwd(), "uploads", "canvas");
+fs.mkdirSync(uploadDir, { recursive: true });
+
+const storage = multer.diskStorage({
+  destination: function (_req, _file, cb) { cb(null, uploadDir); },
+  filename: function (_req, file, cb) {
+    const ext = path.extname(file.originalname || "").slice(0, 10) || "";
+    const base = Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+    cb(null, base + ext);
+  },
+});
+
+function fileFilter(_req, file, cb) {
+  const ok = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/svg+xml",
+  ].includes(String(file.mimetype || ""));
+  if (!ok) return cb(new Error("UNSUPPORTED_FILE_TYPE"), false);
+  cb(null, true);
+}
+
+const upload = multer({
+  storage,
+  fileFilter,
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25MB
+});
+
+router.get("/", requireAuth, listAssets);
+router.get("/:id", requireAuth, getAssetById);
+router.post("/", requireAuth, upload.single("file"), createAsset);
+router.patch("/:id", requireAuth, express.json({ limit: "512kb" }), updateAsset);
+router.delete("/:id", requireAuth, deleteAsset);
+
+export default router;

@@ -1,0 +1,260 @@
+import mongoose from "mongoose";
+import CanvasProject from "../models/canvas/CanvasProject.js";
+import CanvasDocument from "../models/canvas/CanvasDocument.js";
+import CanvasDocumentVersion from "../models/canvas/CanvasDocumentVersion.js";
+import CanvasTemplate from "../models/canvas/CanvasTemplate.js";
+
+function asObjectId(id) {
+  if (id instanceof mongoose.Types.ObjectId) return id;
+  if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
+  return new mongoose.Types.ObjectId(String(id));
+}
+
+function ok(res, data, requestId) {
+  return res
+    .status(200)
+    .json({ ok: true, data, ...(requestId ? { requestId } : {}) });
+}
+function fail(res, status, code, message, requestId, details) {
+  return res.status(status).json({
+    ok: false,
+    error: { code, message, ...(details != null ? { details } : {}) },
+    ...(requestId ? { requestId } : {}),
+  });
+}
+
+function pickTitle(x) {
+  const t = typeof x === "string" ? x.trim() : "";
+  return t ? t.slice(0, 140) : "Untitled template";
+}
+
+function uniqTags(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const x of arr) {
+    const s = typeof x === "string" ? x.trim() : "";
+    if (!s) continue;
+    const k = s.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(s.slice(0, 40));
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+// ADMIN: GET /api/v1/admin/canvas/templates
+export async function adminListTemplates(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit || 50)));
+    const status =
+      typeof req.query.status === "string" ? req.query.status : null;
+
+    const q = {};
+    if (status && ["draft", "published", "archived"].includes(status))
+      q.status = status;
+
+    const items = await CanvasTemplate.find(q)
+      .sort({ updatedAt: -1 })
+      .limit(limit)
+      .lean();
+    return ok(res, { items }, requestId);
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "TEMPLATES_LIST_FAILED",
+      "Načtení templates selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+// PUBLIC: GET /api/v1/public/canvas/templates
+export async function publicListTemplates(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const limit = Math.max(1, Math.min(60, Number(req.query.limit || 30)));
+    const kind =
+      typeof req.query.kind === "string"
+        ? req.query.kind.trim().slice(0, 40)
+        : null;
+
+    const q = { status: "published" };
+    if (kind) q.kind = kind;
+
+    const items = await CanvasTemplate.find(q)
+      .sort({ updatedAt: -1 })
+      .limit(limit)
+      .select({ doc: 0 }) // public list bez obřího doc payloadu
+      .lean();
+
+    return ok(res, { items }, requestId);
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "TEMPLATES_PUBLIC_LIST_FAILED",
+      "Načtení veřejných templates selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+
+// ADMIN: POST /api/v1/admin/canvas/templates
+// body: { projectId, version, title?, tags?, priceMinor?, currency? }
+export async function adminCreateTemplateFromProject(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+  try {
+    const owner = asObjectId(req.user?._id || req.user?.id);
+    if (!owner)
+      return fail(
+        res,
+        401,
+        "AUTH_REQUIRED",
+        "Nepřihlášený uživatel.",
+        requestId
+      );
+
+    const body = req.body || {};
+    const projectId = asObjectId(body.projectId);
+    if (!projectId)
+      return fail(res, 400, "BAD_PROJECT_ID", "Neplatné projectId.", requestId);
+
+    // version je volitelná: když není poslaná, vezmeme latest verzi projektu (SaaS default)
+    let versionRaw = body?.version;
+    if (
+      versionRaw == null ||
+      versionRaw === "" ||
+      Number.isNaN(Number(versionRaw))
+    ) {
+      const latest = await CanvasDocumentVersion.findOne({
+        projectId,
+        ownerUserId: owner,
+      })
+        .sort({ version: -1 })
+        .select({ version: 1 })
+        .lean();
+      versionRaw = latest?.version ?? null;
+    }
+
+    const version = Number.parseInt(String(versionRaw ?? ""), 10);
+    if (!Number.isFinite(version) || version < 1) {
+      return fail(res, 400, "BAD_VERSION", "Neplatná verze.", requestId);
+    }
+
+    const project = await CanvasProject.findOne({ _id: projectId }).lean();
+    if (!project)
+      return fail(
+        res,
+        404,
+        "PROJECT_NOT_FOUND",
+        "Projekt nenalezen.",
+        requestId
+      );
+
+    const documentId = asObjectId(project.documentId);
+    if (!documentId)
+      return fail(
+        res,
+        409,
+        "DOC_POINTER_MISSING",
+        "Projekt nemá documentId (backfill).",
+        requestId
+      );
+
+    const doc = await CanvasDocument.findOne({
+      _id: documentId,
+      projectId,
+    }).lean();
+    if (!doc)
+      return fail(
+        res,
+        404,
+        "DOC_NOT_FOUND",
+        "CanvasDocument nenalezen.",
+        requestId
+      );
+
+    const ver = await CanvasDocumentVersion.findOne({
+      documentId,
+      projectId,
+      version,
+    }).lean();
+    if (!ver)
+      return fail(
+        res,
+        404,
+        "VERSION_NOT_FOUND",
+        "Verze nenalezena.",
+        requestId
+      );
+
+    const payloadStr = JSON.stringify({
+      doc: ver.doc || {},
+      meta: ver.meta || {},
+    });
+    const sizeBytes = Buffer.byteLength(payloadStr, "utf8");
+
+    const created = await CanvasTemplate.create({
+      ownerUserId: owner,
+      status: typeof body.status === "string" ? body.status : "draft",
+      title: pickTitle(body.title || project.title || "Untitled template"),
+      kind: body.kind || project.kind || "canvas",
+      tags: uniqTags(body.tags),
+
+      sourceProjectId: projectId,
+      sourceDocumentId: documentId,
+      sourceVersion: version,
+
+      doc: ver.doc || {},
+      meta: ver.meta || {},
+      sizeBytes,
+
+      priceMinor: Number(body.priceMinor || 0) || 0,
+      currency:
+        typeof body.currency === "string"
+          ? body.currency.trim().slice(0, 8)
+          : "CZK",
+    });
+
+    return ok(
+      res,
+      { item: created.toObject(), templateId: String(created._id) },
+      requestId
+    );
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "TEMPLATE_CREATE_FAILED",
+      "Vytvoření template selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}
+export async function adminCreateTemplateFromProject(req, res) {
+  const requestId = req.headers["x-request-id"] || null;
+
+  try {
+    // celý obsah funkce
+    // VALIDACE
+    // DB dotazy
+    // CanvasTemplate.create(...)
+    // return ok(...)
+  } catch (err) {
+    return fail(
+      res,
+      500,
+      "TEMPLATE_CREATE_FAILED",
+      "Vytvoření template selhalo.",
+      requestId,
+      String(err?.message || err)
+    );
+  }
+}

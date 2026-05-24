@@ -1,0 +1,353 @@
+// backend/routes/v1/canvasOpsRoutes.js
+// POST /api/v1/canvas/projects/:id/ops
+// Canva-level autosave: optimistic concurrency (baseVersion), deterministic ops apply, dedupe by hash+bytes.
+
+import express from "express";
+import crypto from "crypto";
+
+// ⬇️ uprav importy podle tvé struktury modelů
+import CanvasProject from "../../models/canvas/CanvasProject.js";
+import CanvasDocument from "../../models/canvas/CanvasDocument.js";
+import CanvasDocumentVersion from "../../models/canvas/CanvasDocumentVersion.js";
+
+import { normalizeOp } from "../../services/canvas/ops.contracts.js";
+import { applyOps } from "../../services/canvas/ops.engine.js";
+
+import { requireAuthWithUser } from "../../middleware/authMiddleware.js";
+
+const router = express.Router();
+
+/* TM_CANVAS_OPS_AUTH_GUARD_V1_DONE */
+// Canvas OPS = write endpoint -> must have req.user
+router.use(requireAuthWithUser);
+
+function isAdminUser(u) {
+  const t = String(u?.accountType || u?.plan || u?.role || "").toUpperCase();
+  return t === "ADMIN";
+}
+
+function pickOwnerId(project) {
+  return project?.ownerUserId || null;
+}
+/* /TM_CANVAS_OPS_AUTH_GUARD_V1_DONE */
+
+function clampInt(n, a, b) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return a;
+  const i = Math.trunc(x);
+  return Math.max(a, Math.min(b, i));
+}
+
+function isPlainObject(x) {
+  return x != null && typeof x === "object" && !Array.isArray(x);
+}
+
+function pickRequestId(req) {
+  const h =
+    req.get("x-request-id") ||
+    req.get("x-trezzo-request-id") ||
+    req.get("x-correlation-id") ||
+    null;
+  return typeof h === "string" && h.trim() ? h.trim() : crypto.randomUUID();
+}
+
+function ok(res, data, meta = {}) {
+  return res.json({ ok: true, data, meta });
+}
+
+function fail(res, status, code, message, meta = {}) {
+  return res.status(status).json({ ok: false, error: { code, message }, meta });
+}
+
+function stableJson(obj) {
+  // stable stringify (sorted keys) for consistent hashing
+  const seen = new WeakSet();
+
+  const sorter = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+  const walk = (x) => {
+    if (x === null || typeof x !== "object") return x;
+    if (seen.has(x)) return "[Circular]";
+    seen.add(x);
+
+    if (Array.isArray(x)) return x.map(walk);
+
+    const keys = Object.keys(x).sort(sorter);
+    const out = {};
+    for (const k of keys) out[k] = walk(x[k]);
+    return out;
+  };
+
+  return JSON.stringify(walk(obj));
+}
+
+function hashAndBytes(doc) {
+  const json = stableJson(doc);
+  const bytes = Buffer.byteLength(json, "utf8");
+  const hash = crypto.createHash("sha256").update(json).digest("hex");
+  return { hash, bytes };
+}
+
+/**
+ * Body:
+ * {
+ *   baseVersion: number (required)  // optimistic lock
+ *   ops: Array                      // required
+ *   client: { id?, ts? }            // optional
+ *   meta?: { ... }                  // optional
+ * }
+ */
+router.post("/projects/:id/ops", async (req, res) => {
+  const requestId = pickRequestId(req);
+
+  try {
+    const projectId = req.params.id;
+
+    const body = isPlainObject(req.body) ? req.body : {};
+    const baseVersion = Number(body.baseVersion);
+
+    if (!Number.isInteger(baseVersion) || baseVersion < 0) {
+      return fail(
+        res,
+        400,
+        "BAD_REQUEST",
+        "baseVersion is required (int >= 0).",
+        { requestId }
+      );
+    }
+
+    const rawOps = Array.isArray(body.ops) ? body.ops : null;
+    if (!rawOps || rawOps.length === 0) {
+      return fail(res, 400, "BAD_REQUEST", "ops must be a non-empty array.", {
+        requestId,
+      });
+    }
+    if (rawOps.length > 500) {
+      return fail(res, 413, "TOO_MANY_OPS", "Too many ops (max 500).", {
+        requestId,
+      });
+    }
+
+    // Normalize + validate ops
+    let ops;
+    try {
+      ops = rawOps.map((o) => normalizeOp(o));
+    } catch (e) {
+      return fail(res, 400, "INVALID_OP", e?.message || "Invalid op payload.", {
+        requestId,
+      });
+    }
+
+    // Load project
+    const project = await CanvasProject.findById(projectId).lean();
+    if (!project) {
+      return fail(res, 404, "NOT_FOUND", "CanvasProject not found.", {
+        requestId,
+      });
+    }
+
+
+      // Ownership / permission check
+      // NOTE: adjust pickOwnerId() once you confirm the canonical owner field in CanvasProject
+      const user = req.user;
+      if (!user) {
+        return fail(res, 401, "UNAUTHENTICATED", "Missing user context.", { requestId });
+      }
+      if (!isAdminUser(user)) {
+        const ownerId = pickOwnerId(project);
+        const uid = String(user._id || user.id || "");
+        if (!ownerId || String(ownerId) !== uid) {
+          return fail(res, 403, "FORBIDDEN", "You do not have access to this project.", {
+            requestId,
+            projectId,
+          });
+        }
+      }
+    const documentId = project.documentId || project.document?._id || null;
+    if (!documentId) {
+      return fail(
+        res,
+        409,
+        "MISSING_DOCUMENT",
+        "Project has no documentId (backfill missing).",
+        { requestId }
+      );
+    }
+
+    const currentVersion = Number(project.currentVersion ?? 0);
+    if (!Number.isInteger(currentVersion) || currentVersion < 0) {
+      return fail(
+        res,
+        500,
+        "CORRUPT_PROJECT",
+        "Project currentVersion is invalid.",
+        { requestId }
+      );
+    }
+
+    // Optimistic concurrency check
+    if (currentVersion !== baseVersion) {
+      return fail(
+        res,
+        409,
+        "VERSION_CONFLICT",
+        `Version conflict: project.currentVersion=${currentVersion}, baseVersion=${baseVersion}.`,
+        { requestId, currentVersion, baseVersion }
+      );
+    }
+
+    // Load current snapshot (version doc)
+    const curVerDoc = await CanvasDocumentVersion.findOne({
+      documentId,
+      version: currentVersion,
+    })
+      .lean()
+      .exec();
+
+    if (!curVerDoc || !curVerDoc.snapshot) {
+      return fail(
+        res,
+        409,
+        "MISSING_VERSION_SNAPSHOT",
+        `Missing snapshot for document version ${currentVersion}.`,
+        { requestId, documentId, currentVersion }
+      );
+    }
+
+    const beforeSnapshot = curVerDoc.snapshot;
+
+    // Apply ops deterministically
+    const {
+      doc: nextSnapshot,
+      changed,
+      warnings,
+    } = applyOps(beforeSnapshot, ops, {
+      clone: true,
+    });
+
+    // If no change -> dedupe, no new version
+    if (!changed) {
+      return ok(
+        res,
+        {
+          projectId,
+          documentId,
+          baseVersion,
+          newVersion: currentVersion,
+          changed: false,
+          saved: false,
+          warnings,
+        },
+        { requestId }
+      );
+    }
+
+    // Dedupe (hash+bytes) vs current version snapshot
+    const curHB = hashAndBytes(beforeSnapshot);
+    const nextHB = hashAndBytes(nextSnapshot);
+
+    if (curHB.hash === nextHB.hash && curHB.bytes === nextHB.bytes) {
+      // changed=true but result equals (rare; but safe)
+      return ok(
+        res,
+        {
+          projectId,
+          documentId,
+          baseVersion,
+          newVersion: currentVersion,
+          changed: false,
+          saved: false,
+          warnings: [
+            ...warnings,
+            "DEDUPED_BY_HASH: next snapshot equals current snapshot.",
+          ],
+        },
+        { requestId }
+      );
+    }
+
+    // Write next version atomically:
+    // 1) create CanvasDocumentVersion(version=currentVersion+1)
+    // 2) bump project.currentVersion only if still equals baseVersion
+    // 3) update CanvasDocument pointers (best-effort)
+    const newVersion = currentVersion + 1;
+
+    // Minimal audit payload (keeps DB lean)
+    const audit = {
+      requestId,
+      baseVersion,
+      newVersion,
+      opsCount: ops.length,
+      clientId: body?.client?.id || null,
+      ts: body?.client?.ts || null,
+    };
+
+    // Create new version doc first (idempotent-ish check)
+    // If someone already wrote that version, we will detect conflict on project update.
+    await CanvasDocumentVersion.create({
+      documentId,
+      version: newVersion,
+      snapshot: nextSnapshot,
+      contentHash: nextHB.hash,
+      byteSize: nextHB.bytes,
+      createdAt: new Date(),
+      audit,
+    });
+
+    // Update project with compare-and-swap
+    const updatedProject = await CanvasProject.findOneAndUpdate(
+      { _id: projectId, currentVersion: baseVersion },
+      { $set: { currentVersion: newVersion, updatedAt: new Date() } },
+      { new: true }
+    ).lean();
+
+    if (!updatedProject) {
+      // Race: rollback is optional; we keep version for forensic/audit
+      return fail(
+        res,
+        409,
+        "VERSION_CONFLICT_AFTER_SAVE",
+        "Version saved but project.currentVersion was changed concurrently.",
+        { requestId, projectId, documentId, baseVersion, newVersion }
+      );
+    }
+
+    // Best-effort document pointer update
+    try {
+      await CanvasDocument.updateOne(
+        { _id: documentId },
+        {
+          $set: {
+            currentVersion: newVersion,
+            updatedAt: new Date(),
+            lastSavedAt: new Date(),
+            lastContentHash: nextHB.hash,
+            lastByteSize: nextHB.bytes,
+          },
+        }
+      ).exec();
+    } catch {
+      // do not fail autosave because of pointer update
+    }
+
+    return ok(
+      res,
+      {
+        projectId,
+        documentId,
+        baseVersion,
+        newVersion,
+        changed: true,
+        saved: true,
+        warnings,
+      },
+      { requestId }
+    );
+  } catch (e) {
+    return fail(res, 500, "INTERNAL", e?.message || "Unknown error.", {
+      requestId,
+    });
+  }
+});
+
+export default router;

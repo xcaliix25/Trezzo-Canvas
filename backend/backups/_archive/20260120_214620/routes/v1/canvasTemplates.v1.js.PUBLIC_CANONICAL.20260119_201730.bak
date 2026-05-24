@@ -1,0 +1,45 @@
+import express from "express";
+import { requireAuth } from "../../middleware/authMiddleware.js";
+
+import {
+  adminListTemplates,
+  publicListTemplates,
+  adminCreateTemplateFromProject,
+} from "../../controllers/canvasTemplatesController.js";
+
+// pokud máš v projektu admin guard middleware, doplň sem (např. requireAdmin / requireRole).
+// Teď jedeme jen requireAuth, a případně si to zpřísníš v dalším kroku.
+const adminRouter = express.Router();
+adminRouter.use(requireAuth);
+adminRouter.use(requireAdmin);
+
+adminRouter.get("/", adminListTemplates);
+adminRouter.get("/templates", adminListTemplates);
+
+adminRouter.post("/", express.json({ limit: "6mb" }), adminCreateTemplateFromProject);
+adminRouter.post("/templates", express.json({ limit: "6mb" }), adminCreateTemplateFromProject);
+
+
+function requireAdmin(req, res, next) {
+  const u = req.user || {};
+  const t = String(u.accountType || u.plan || "").toUpperCase();
+  if (t === "ADMIN") return next();
+  return res.status(403).json({ ok:false, error:{ code:"FORBIDDEN", message:"Admin only." } });
+}
+
+const publicRouter = express.Router();
+publicRouter.get("/templates", publicListTemplates);
+
+export { adminRouter as adminCanvasTemplatesV1Router, publicRouter as publicCanvasTemplatesV1Router };
+
+/* TM_CANVAS_TEMPLATES_V1_ROUTER_WRAPPER_DONE */
+const router = express.Router();
+
+// Public templates
+router.use("/", publicRouter);
+
+// Admin templates (guarded by requireAuth + requireAdmin inside adminRouter)
+router.use("/admin", adminRouter);
+
+export default router;
+/* /TM_CANVAS_TEMPLATES_V1_ROUTER_WRAPPER_DONE */

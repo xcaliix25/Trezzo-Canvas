@@ -1,0 +1,23 @@
+import mongoose from "mongoose";
+const { Schema, model, models } = mongoose;
+
+const CanvasDocumentSchema = new Schema(
+  {
+    ownerUserId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    projectId: { type: Schema.Types.ObjectId, ref: "CanvasProject", required: true},
+
+    status: { type: String, enum: ["active", "archived"], default: "active", index: true },
+
+    // pointer na poslední aktivní verzi
+    activeVersion: { type: Schema.Types.ObjectId, ref: "CanvasDocumentVersion", default: null, index: true },
+
+    // pro rychlý list
+    kind: { type: String, default: "canvas", maxlength: 40, trim: true },
+  },
+  { timestamps: true }
+);
+
+// 1 dokument per project (nejjednodušší)
+CanvasDocumentSchema.index({ projectId: 1 }, { unique: true });
+
+export default models.CanvasDocument || model("CanvasDocument", CanvasDocumentSchema);

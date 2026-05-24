@@ -1,0 +1,13 @@
+/**
+ * Canonical PUBLIC templates routes.
+ * Mounted at: /api/v1/public/canvas/templates
+ *
+ * Source of truth remains in routes/v1/canvasTemplates.v1.js
+ */
+import canvasTemplatesV1, {
+  publicRouter as _publicRouter,
+} from "./canvasTemplates.v1.js";
+
+// Prefer named router if exported, fallback to default router if it already handles public list.
+const r = _publicRouter || canvasTemplatesV1;
+export default r;

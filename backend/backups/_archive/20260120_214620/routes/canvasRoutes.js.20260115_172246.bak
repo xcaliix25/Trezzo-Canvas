@@ -1,0 +1,46 @@
+import express from "express";
+import { requireAuth } from "../middleware/authMiddleware.js";
+import { requireEntitlement } from "../middleware/monetizationSSoT.js";
+
+export const publicCanvasRouter = express.Router();
+
+// GET /api/public/canvas/overview
+publicCanvasRouter.get("/overview", (req, res) => {
+  res.json({ ok: true, scope: "public", feature: "canvas", ts: new Date().toISOString() });
+});
+
+const router = express.Router();
+router.use(requireAuth);
+
+/**
+ * GET /api/canvas/overview
+ * FREE musí mít přístup (editor existuje i pro FREE), paywall řešíme akcemi.
+ */
+router.get("/overview", (req, res) => {
+  res.json({
+    ok: true,
+    scope: "private",
+    feature: "canvas",
+    plan: req.user.plan || req.user.accountType || "FREE",
+    ts: new Date().toISOString(),
+  });
+});
+
+/**
+ * POST /api/canvas/open
+ * - když CANVAS_FREE_PAY_MODE=create => FREE dostane 402 (paywall)
+ * - když download => FREE projde (editor otevře), platí až export
+ */
+router.post("/open", requireEntitlement("CANVAS_OPEN"), (req, res) => {
+  res.json({ ok: true, opened: true, projectId: `cv_${Date.now()}` });
+});
+
+/**
+ * POST /api/canvas/export
+ * - FREE vždy 402 (paid action), PLUS/BIZ ok
+ */
+router.post("/export", requireEntitlement("CANVAS_EXPORT"), (req, res) => {
+  res.json({ ok: true, jobId: `cvexp_${Date.now()}`, note: "TODO: render/export pipeline" });
+});
+
+export default router;

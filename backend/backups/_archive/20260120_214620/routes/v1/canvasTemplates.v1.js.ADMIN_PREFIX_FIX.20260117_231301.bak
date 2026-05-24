@@ -1,0 +1,21 @@
+import express from "express";
+import { requireAuth } from "../../middleware/authMiddleware.js";
+
+import {
+  adminListTemplates,
+  publicListTemplates,
+  adminCreateTemplateFromProject,
+} from "../../controllers/canvasTemplatesController.js";
+
+// pokud máš v projektu admin guard middleware, doplň sem (např. requireAdmin / requireRole).
+// Teď jedeme jen requireAuth, a případně si to zpřísníš v dalším kroku.
+const adminRouter = express.Router();
+adminRouter.use(requireAuth);
+
+adminRouter.get("/templates", adminListTemplates);
+adminRouter.post("/templates", express.json({ limit: "6mb" }), adminCreateTemplateFromProject);
+
+const publicRouter = express.Router();
+publicRouter.get("/templates", publicListTemplates);
+
+export { adminRouter as adminCanvasTemplatesV1Router, publicRouter as publicCanvasTemplatesV1Router };
